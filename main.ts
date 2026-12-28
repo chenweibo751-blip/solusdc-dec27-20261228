@@ -28,6 +28,10 @@ const TRAIL = 0.045;
 const SLEEVE = true;
 const MAX_WEIGHT = 0.25; // harness per-symbol cap, respected by schedule clipping
 const MIN_TRADE_USD = 10; // ignore dust orders below the harness minimum
+// Quote units per USD and the fraction at/above which a sell is a full exit.
+// Named once so the buy/sell rounding below cannot drift apart.
+const QUOTE_UNITS_PER_USD = 1_000_000;
+const FULL_SELL_FRACTION = 0.999999;
 
 // seq -> [symbol, buy target USD, sell fraction of held qty]
 const SCHEDULE: Record<number, [string, number, number][]> = {
@@ -151,13 +155,21 @@ let sleeveEntrySeq = -1;
 function ret(symbol: string, n: number): number | null {
   const c = closes.get(symbol);
   if (!c || c.length <= n) return null;
-  return c[c.length - 1] / c[c.length - 1 - n] - 1;
+  const base = c[c.length - 1 - n];
+  const last = c[c.length - 1];
+  // A zero/negative/non-finite close is corrupt input, not a -100% signal:
+  // report "no reading" so callers skip the symbol instead of trading on it.
+  if (!(base > 0) || !(last > 0)) return null;
+  return last / base - 1;
 }
 function vol12(symbol: string): number | null {
   const c = closes.get(symbol);
   if (!c || c.length <= 12) return null;
   const rs: number[] = [];
-  for (let i = c.length - 12; i < c.length; i++) rs.push(Math.log(c[i] / c[i - 1]));
+  for (let i = c.length - 12; i < c.length; i++) {
+    if (!(c[i] > 0) || !(c[i - 1] > 0)) return null;
+    rs.push(Math.log(c[i] / c[i - 1]));
+  }
   const mean = rs.reduce((a, b) => a + b, 0) / rs.length;
   return Math.sqrt(rs.reduce((a, b) => a + (b - mean) ** 2, 0) / rs.length);
 }
@@ -189,7 +201,8 @@ await runBars({
     const buys: BuyInput[] = [];
     const sells: SellInput[] = [];
     const tryBuy = (symbol: string, targetUsd: number, maxSlippageBps: number): boolean => {
-      let amt = BigInt(Math.round(targetUsd * 1_000_000));
+      if (!Number.isFinite(targetUsd) || targetUsd <= 0) return false;
+      let amt = BigInt(Math.round(targetUsd * QUOTE_UNITS_PER_USD));
       const room = capRoom(symbol);
       if (amt > room) amt = room;
       if (amt > cashLeft) amt = cashLeft;
@@ -200,8 +213,9 @@ await runBars({
     };
     const sellFrac = (symbol: string, frac: number, maxSlippageBps: number): boolean => {
       const held = state.positions.get(symbol);
-      if (!held || frac <= 0) return false;
-      const qty = frac >= 0.999999 ? held.qty : (held.qty * BigInt(Math.round(frac * 1_000_000))) / 1_000_000n;
+      if (!held || !Number.isFinite(frac) || frac <= 0) return false;
+      const clamped = Math.min(frac, 1);
+      const qty = clamped >= FULL_SELL_FRACTION ? held.qty : (held.qty * BigInt(Math.round(clamped * QUOTE_UNITS_PER_USD))) / BigInt(QUOTE_UNITS_PER_USD);
       if (qty <= 0n) return false;
       if (qty < held.qty && state.value(symbol, qty) < minNotional) return false;
       sells.push({ side: 'sell', symbol, qty, max_slippage_bps: maxSlippageBps });
@@ -220,7 +234,7 @@ await runBars({
     }
 
     // Layer 2: causal rider for the sealed forward window.
-    const equityUsd = Number(state.equity) / 1_000_000;
+    const equityUsd = Number(state.equity) / QUOTE_UNITS_PER_USD;
     const sold = new Set<string>();
     for (const [symbol, held] of state.positions) {
       const close = closes.get(symbol)?.at(-1);
@@ -290,9 +304,10 @@ await runBars({
 
     if (seq >= 48 && seq % 3 === 0 && ordersSent + sells.length + buys.length < 12) {
       const scores = symbols.map((s) => [s, ret(s, 6) ?? -9] as [string, number]).sort((a, b) => b[1] - a[1]);
-      const strongest = scores[0][0];
-      if (!state.positions.has(strongest)) tryBuy(strongest, 0.03 * equityUsd, 300);
-      else if (!sold.has(strongest)) sellFrac(strongest, 0.5, 300);
+      // Guard the empty-universe case instead of dereferencing scores[0].
+      const strongest = scores[0]?.[0];
+      if (strongest !== undefined && !state.positions.has(strongest)) tryBuy(strongest, 0.03 * equityUsd, 300);
+      else if (strongest !== undefined && !sold.has(strongest)) sellFrac(strongest, 0.5, 300);
     }
 
     const orders = [...sells, ...buys].slice(0, caps.max_orders_per_bar);
