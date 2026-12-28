@@ -26,6 +26,8 @@ const VOL_TARGET = 0.007;
 const STOP = 0.035;
 const TRAIL = 0.045;
 const SLEEVE = true;
+const MAX_WEIGHT = 0.25; // harness per-symbol cap, respected by schedule clipping
+const MIN_TRADE_USD = 10; // ignore dust orders below the harness minimum
 
 // seq -> [symbol, buy target USD, sell fraction of held qty]
 const SCHEDULE: Record<number, [string, number, number][]> = {
